@@ -45,3 +45,5 @@ from streamlink.validate._validators import (
     validator_xml_xpath_string as xml_xpath_string,
     validator_nextjs_inline_rsc as nextjs_inline_rsc,
 )
+
+from streamlink.validate._exception import ValidationError
