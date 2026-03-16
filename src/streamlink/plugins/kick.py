@@ -11,6 +11,7 @@ $metadata title
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, replace as dataclass_replace
 from ssl import OP_NO_TICKET
@@ -33,6 +34,7 @@ from streamlink.stream.hls import (
     parse_tag,
 )
 from streamlink.utils.data import search_dict
+from streamlink.utils.parse import parse_json
 
 
 log = getLogger(__name__)
@@ -169,9 +171,12 @@ class Kick(Plugin):
     _URL_API_LIVESTREAM = "https://kick.com/api/v2/channels/{channel}/livestream"
     _URL_API_VOD = "https://web.kick.com/api/v1/channels/{channel}/videos/{vod}"
     _URL_API_CLIP = "https://kick.com/api/v2/clips/{clip}"
+    _URL_VOD_PARSER = re.compile(r'kick\.com/([^/]+)/videos/([a-f0-9\-]{36})')
+    _CHANNEL_ID_PARSER = re.compile(r'\\"channelId\\":(\d{8})')
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.metadata = {}
         self.session.http.mount("https://kick.com/", KickAdapter())
         self.session.http.headers.update(self.cache.get(self._CACHE_HEADERS, {}))
         self.session.http.headers.update({
@@ -241,7 +246,7 @@ class Kick(Plugin):
             "sec-fetch-user": "?1",
         }
 
-    def _query_api(self, url, schema, secondary_attempt=False):
+    def _just_query(self, url, secondary_attempt=False):
         res = self.session.http.get(
             url,
             headers=self._get_api_headers(),
@@ -249,15 +254,17 @@ class Kick(Plugin):
         )
         if res.status_code == 403 and not secondary_attempt and self._get_cookies_from_webbrowser():
             # re-attempt API query after getting (new) cookies
-            return self._query_api(url, schema, secondary_attempt=True)
+            return self._just_query(url, secondary_attempt=True)
 
         try:
             res.raise_for_status()
         except Exception as err:
             raise PluginError(f"Error while querying Kick API: {err or '403 status response'}") from err
+        return res.text
 
+    @staticmethod
+    def _just_schema(ret_json, schema):
         main_schema = validate.Schema(
-            validate.parse_json(),
             validate.any(
                 validate.all(
                     {"message": str},
@@ -275,84 +282,116 @@ class Kick(Plugin):
                 ),
             ),
         )
-        restype, data = main_schema.validate(res.text)
+        restype, data = main_schema.validate(ret_json)
 
         if restype == "error":
             raise PluginError(f"Error while querying Kick API: {data or 'unknown error'}")
         if not data:
             raise NoStreamsError
+        return data
 
+    def _query_api(self, url, schema, secondary_attempt=False):
+        ret_text = self._just_query(url, secondary_attempt=secondary_attempt)
+        ret_json = parse_json(ret_text)
+        log.debug(f'GQL response %s', json.dumps(ret_json, indent=2))
+        data = self._just_schema(ret_json, schema)
         return data
 
     def _get_streams_live(self):
         self.author = self.match["channel"]
 
-        hls_url, self.id, self.category, self.title = self._query_api(
-            self._URL_API_LIVESTREAM.format(channel=self.author),
-            schema=validate.Schema(
-                {
-                    "data": {
-                        "playback_url": validate.url(path=validate.endswith(".m3u8")),
-                        "id": int,
-                        "category": {"name": str},
-                        "session_title": str,
-                    },
+        schema = validate.Schema(
+            {
+                "data": {
+                    "playback_url": validate.url(path=validate.endswith(".m3u8")),
+                    "id": int,
+                    "category": {"name": str},
+                    "session_title": str,
+                    "created_at": str,
                 },
-                validate.get("data"),
-                validate.union_get(
-                    "playback_url",
-                    "id",
-                    ("category", "name"),
-                    "session_title",
-                ),
-            ),
+            },
+            validate.get("data"),
+            validate.transform(
+                lambda data: {
+                    "playback_url": data["playback_url"],
+                    "id": data["id"],
+                    "category": data["category"]["name"],
+                    "title": data["session_title"],
+                    "createdAt": data["created_at"],
+                }
+            )
         )
+        query = self._URL_API_LIVESTREAM.format(channel=self.author)
+        log.debug(f'GQL query: {query}')
+        res_text = self._just_query(query)
+        log.debug(f'GQL response: {res_text}')
+        res_json = parse_json(res_text)
+        if (not res_json) or (not res_json["data"]):
+            raise NoStreamsError
+        self.metadata = schema.validate(res_json)
+
+        hls_url = self.metadata["playback_url"]
+        self.id = self.metadata["id"]
+        self.category = self.metadata["category"]
+        self.title = self.metadata["title"]
 
         return KickHLSStream.parse_variant_playlist(self.session, hls_url, low_latency=self.get_option("low-latency"))
 
     def _get_streams_vod(self):
         self.id = self.match["vod"]
-
-        channel_id = self.session.http.get(
-            self.url,
-            schema=validate.Schema(
-                validate.parse_html(),
-                validate.xml_xpath_string(".//script[contains(text(),'channel_id')][1]/text()"),
-                validate.none_or_all(
-                    validate.nextjs_inline_rsc(),
-                    validate.transform(lambda data: next(search_dict(data, "channel_id"), None)),
-                ),
+        schema_cid = validate.Schema(
+            validate.xml_xpath_string(
+                r".//script[contains(text(),'dehydratedAt')][1]"
+            ),
+            validate.all(
+                validate.nextjs_inline_rsc(),
+                validate.transform(lambda data: next(search_dict(data, "channel"))['id']),
             ),
         )
+
+        page_text = self._just_query(self.url)
+        log.debug(f"route html: {page_text}")
+        channel_id = self._CHANNEL_ID_PARSER.search(page_text).group(1)
+        log.debug(f"route val: {channel_id}")
         if not channel_id:
-            return
+            return {}
 
-        hls_url, self.author, self.category, self.title = self._query_api(
-            self._URL_API_VOD.format(channel=channel_id, vod=self.id),
-            schema=validate.Schema(
-                {
-                    "data": {
-                        "recording_url": validate.url(path=validate.endswith(".m3u8")),
-                        "channel": {
-                            "username": str,
-                        },
-                        "category": {
-                            "name": str,
-                        },
-                        "title": str,
-                    },
+        query = self._URL_API_VOD.format(channel=channel_id, vod=self.id)
+        schema = validate.Schema(
+            {
+                "category": {
+                    "name": str,
                 },
-                validate.get("data"),
-                validate.union_get(
-                    "recording_url",
-                    ("channel", "username"),
-                    ("category", "name"),
-                    "title",
-                ),
-            ),
+                "channel": {
+                    "username": str,
+                },
+                "id": str,
+                "recording_url": str,
+                "start_time": str,
+                "title": str,
+            },
+            validate.transform(
+                lambda data: {
+                    "id": data["id"],
+                    "author": data["channel"]["username"],
+                    "title": data["title"],
+                    "category": data["category"]["name"],
+                    "createdAt": data["start_time"],
+                    "playback_url": data["recording_url"],
+                }
+            )
         )
 
-        return HLSStream.parse_variant_playlist(self.session, hls_url)
+        log.debug(f'GQL query: {query}')
+        res_text = self._just_query(query)
+        log.debug(f'GQL response: {res_text}')
+        res_json = parse_json(res_text)
+        self.metadata = schema.validate(res_json["data"])
+
+        self.id = self.metadata["id"]
+        self.category = self.metadata["category"]
+        self.title = self.metadata["title"]
+        return HLSStream.parse_variant_playlist(self.session, self.metadata["playback_url"])
 
     def _get_streams_clip(self):
         self.id = self.match["clip"]
@@ -386,6 +425,13 @@ class Kick(Plugin):
             return self._get_streams_vod()
         if self.matches["clip"]:
             return self._get_streams_clip()
+        raise TypeError(f"Invalid stream type {self.matches}")
+
+    def get_metadata(self) -> dict:
+        smeta: dict = super().get_metadata()
+        data = smeta | self.metadata
+        return data
+
 
 
 __plugin__ = Kick
